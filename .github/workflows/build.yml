@@ -66,6 +66,7 @@ jobs:
           # Fix onScanDone signature: nw_wifi_events expects void (*)(int)
           sed -i '' 's/^void onScanDone() {/void onScanDone(int) {/' device/package/wifi/IcelandWifiRuntime.cpp
           sed -i '' 's/^void on_scan_done() {/void on_scan_done(int) {/' device/package/wifi/IcelandWifiNet.cpp
+          sed -i '' 's/{ on_scan_done(); }/{ on_scan_done(0); }/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/OPD_UNIXNU_FIRST_LBA  39833595ULL/OPD_UNIXNU_FIRST_LBA  85123067ULL/; s/OPD_UNIXNU_LAST_LBA   61853690ULL/OPD_UNIXNU_LAST_LBA   124444666ULL/' device/patches/xnu-12377/iceland-board-ufs-pac.patch
           grep -E '^(first_lba|last_lba|data_gib)' device/board.toml
           grep -E 'OPD_UNIXNU_(FIRST|LAST)_LBA' device/patches/xnu-12377/iceland-board-ufs-pac.patch
