@@ -241,11 +241,19 @@ jobs:
           mkdir artifacts
           target=UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos
           cp "$target/boot/boot.img" "$target/payload/payload.img" "$target/kernel/kernel.macho" "$target/package.manifest.json" artifacts/
+          # Split-boot: UEFI-only image without the 200MiB ESP ramdisk, fits 96MiB boot_b
+          (cd UniXNU && ./unixnu bootimg -D ../device --uefi ../uefi-iceland --ramdisk none -o ../artifacts/boot-uefi-only.img) || echo "WARN bootimg --ramdisk none failed, inspect unixnu bootimg --help"
+          ls -la artifacts/boot-uefi-only.img || true
           cp "$target/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ]; then
             cp "$target/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$target/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-uefi-only
+          path: artifacts/boot-uefi-only.img
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: iceland-macos-27
