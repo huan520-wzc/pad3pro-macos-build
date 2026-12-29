@@ -63,6 +63,8 @@ jobs:
           sed -i '' 's/^last_lba = 61853690/last_lba = 124444666/' device/board.toml
           sed -i '' 's/^data_gib = 64.*/data_gib = 128/' device/board.toml
           sed -i '' 's/256 GB SAMSUNG UFS/512 GB UFS/; s/\[12GB+256GB adaptation\]/[12GB+512GB adaptation]/' device/board.toml
+          # Fix onScanDone signature: nw_wifi_events expects void (*)(int)
+          sed -i '' 's/^void onScanDone() {/void onScanDone(int) {/' device/package/wifi/IcelandWifiRuntime.cpp
           sed -i '' 's/OPD_UNIXNU_FIRST_LBA  39833595ULL/OPD_UNIXNU_FIRST_LBA  85123067ULL/; s/OPD_UNIXNU_LAST_LBA   61853690ULL/OPD_UNIXNU_LAST_LBA   124444666ULL/' device/patches/xnu-12377/iceland-board-ufs-pac.patch
           grep -E '^(first_lba|last_lba|data_gib)' device/board.toml
           grep -E 'OPD_UNIXNU_(FIRST|LAST)_LBA' device/patches/xnu-12377/iceland-board-ufs-pac.patch
