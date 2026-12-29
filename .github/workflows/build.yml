@@ -1,4 +1,4 @@
-name: Pad 3 Pro 12+512 macOS build (26C5035r)
+name: Pad 3 Pro 12+512 macOS build v4-bisect (26C5035r)
 
 # Cloud build modeled on UniXNU-sheng's macos-lab.yml: the Data seed, the XNU
 # kernel, the payload and the boot image are all produced on a GitHub Actions
