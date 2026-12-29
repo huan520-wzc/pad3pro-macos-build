@@ -68,9 +68,6 @@ jobs:
           sed -i '' 's/^void on_scan_done() {/void on_scan_done(int) {/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/{ on_scan_done(); }/{ on_scan_done(0); }/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/OPD_UNIXNU_FIRST_LBA  39833595ULL/OPD_UNIXNU_FIRST_LBA  85123067ULL/; s/OPD_UNIXNU_LAST_LBA   61853690ULL/OPD_UNIXNU_LAST_LBA   124444666ULL/' device/patches/xnu-12377/iceland-board-ufs-pac.patch
-          # Try uefi-chunks ramdisk compression so boot.img may fit 96MiB boot_b
-          printf '\n[bootimg.image]\nheader_version = 4\nembed_ramdisk_in_kernel = true\nramdisk_compression = "uefi-chunks"\nramdisk_max_bytes = 199229440\n' >> device/board.toml
-          grep -A5 'bootimg.image' device/board.toml
           grep -E '^(first_lba|last_lba|data_gib)' device/board.toml
           grep -E 'OPD_UNIXNU_(FIRST|LAST)_LBA' device/patches/xnu-12377/iceland-board-ufs-pac.patch
       - name: Check out core sources
@@ -153,6 +150,27 @@ jobs:
                       p.write_bytes(new)
                       print('normalized:', p)
           PY
+      - name: Patch UEFI to read payload ESP from hybridswap partition
+        run: |
+          python3 - uefi-iceland/Platforms/OnePlus/icelandPkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.c <<'PYEOF'
+          #!/usr/bin/env python3
+          """Apply hybridswap payload fallback to Opd2513UfsLogDxe.c (idempotent, fail-loud)."""
+          import sys
+          path = sys.argv[1]
+          src = open(path).read()
+          if "PublishHybridswapPayload" in src:
+              print("already patched"); sys.exit(0)
+          c_code = '\n/* ---- hybridswap payload fallback (local patch) ----\n   When no initrd/embedded payload was published, look for the FAT32 ESP\n   (label ICELANDESP) dd-written at offset 0 of the GPT partition named\n   "hybridswap", copy it to RAM and publish it as read-only BlockIo,\n   exactly like PublishEmbeddedPayload does for the appended payload. */\nSTATIC\nVOID\nPublishHybridswapPayload (\n  VOID\n  )\n{\n  UINT64      FirstLba = 0;\n  UINT64      LastLba  = 0;\n  UINT32      FatSectors;\n  UINT64      PayloadBytes;\n  UINTN       Pages;\n  UINT8       *Buf;\n  UINT64      Sectors4k;\n  UINT64      Done;\n  EFI_HANDLE  Handle;\n  EFI_STATUS  Status;\n  UINTN       Idx;\n\n  if (mPayloadBase != NULL) {\n    return;\n  }\n  if (EFI_ERROR (UfsReadBlocks (2, 1, mSectorBuf))) {\n    return;\n  }\n  for (Idx = 0; Idx < 32; Idx++) {\n    UINT8   *Ent  = mSectorBuf + (Idx * 128);\n    UINT16  *Name = (UINT16 *)(Ent + 56);\n    if (CheckUtf16NameEq (Name, "hybridswap")) {\n      FirstLba = *(UINT64 *)(Ent + 32);\n      LastLba  = *(UINT64 *)(Ent + 40);\n      break;\n    }\n  }\n  if ((FirstLba == 0) || (LastLba <= FirstLba) ||\n      (LastLba - FirstLba + 1 < 51200ULL) || (LastLba - FirstLba + 1 > 1048576ULL))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap GPT entry not sane (%llu..%llu)\\n", FirstLba, LastLba));\n    return;\n  }\n  if (EFI_ERROR (UfsReadBlocks (FirstLba, 1, mSectorBuf))) {\n    return;\n  }\n  if ((CompareMem (mSectorBuf + 82, "FAT32   ", 8) != 0) ||\n      (CompareMem (mSectorBuf + 71, "ICELANDESP ", 11) != 0))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap has no ICELANDESP FAT32 at offset 0\\n"));\n    return;\n  }\n  FatSectors   = *(UINT32 *)(mSectorBuf + 32);\n  PayloadBytes = (UINT64)FatSectors * OPD2513_BLK_SIZE;\n  if ((PayloadBytes < 1048576ULL) || (PayloadBytes > 512ULL * 1024 * 1024) ||\n      (PayloadBytes > (LastLba - FirstLba + 1) * UFS_SECTOR_SIZE))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ICELANDESP size %llu not sane\\n", PayloadBytes));\n    return;\n  }\n  Pages = (UINTN)((PayloadBytes + 4095) / 4096);\n  Buf   = AllocatePages (Pages);\n  if (Buf == NULL) {\n    DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: AllocatePages %u failed\\n", (UINT32)Pages));\n    return;\n  }\n  Sectors4k = (PayloadBytes + UFS_SECTOR_SIZE - 1) / UFS_SECTOR_SIZE;\n  for (Done = 0; Done < Sectors4k; ) {\n    UINT32  Chunk = (UINT32)MIN ((UINT64)MAX_XFER_SECTORS, Sectors4k - Done);\n    Status = UfsReadBlocks (FirstLba + Done, Chunk, Buf + Done * UFS_SECTOR_SIZE);\n    if (EFI_ERROR (Status)) {\n      DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: hybridswap read at +%llu failed %r\\n", Done, Status));\n      FreePages (Buf, Pages);\n      return;\n    }\n    Done += Chunk;\n  }\n  mPayloadBase                   = Buf;\n  mPayloadMedia.MediaId          = 1;\n  mPayloadMedia.RemovableMedia   = FALSE;\n  mPayloadMedia.MediaPresent     = TRUE;\n  mPayloadMedia.LogicalPartition = FALSE;\n  mPayloadMedia.ReadOnly         = TRUE;\n  mPayloadMedia.WriteCaching     = FALSE;\n  mPayloadMedia.BlockSize        = OPD2513_BLK_SIZE;\n  mPayloadMedia.IoAlign          = 1;\n  mPayloadMedia.LastBlock        = (PayloadBytes / OPD2513_BLK_SIZE) - 1;\n  Handle = NULL;\n  Status = gBS->InstallMultipleProtocolInterfaces (\n                  &Handle,\n                  &gEfiDevicePathProtocolGuid,\n                  &mPayloadDp,\n                  &gEfiBlockIoProtocolGuid,\n                  &mPayloadBlkIo,\n                  NULL\n                  );\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap ESP %llu MiB at LBA %llu published -> %r\\n",\n          PayloadBytes >> 20, FirstLba, Status));\n}\n\n'
+          anchor_fn = "STATIC\nBOOLEAN\nFlushLogNow ("
+          assert src.count(anchor_fn) == 1, "FlushLogNow anchor not unique"
+          src = src.replace(anchor_fn, c_code + anchor_fn, 1)
+          anchor_call = "  /* Restore ABL UTRLBA before continuing or resetting */"
+          assert src.count(anchor_call) == 1, "restore anchor not unique"
+          src = src.replace(anchor_call, "  PublishHybridswapPayload ();\n\n" + anchor_call, 1)
+          open(path, "w").write(src)
+          print("patched", path)
+          PYEOF
+          grep -n PublishHybridswapPayload uefi-iceland/Platforms/OnePlus/icelandPkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.c
       - name: Diagnose SDK header locations (HIDDriverKit)
         run: |
           echo "== xcrun sdk paths =="
