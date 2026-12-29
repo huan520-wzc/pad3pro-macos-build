@@ -159,19 +159,213 @@ jobs:
         run: |
           python3 - uefi-iceland/Platforms/OnePlus/icelandPkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.c <<'PYEOF'
           #!/usr/bin/env python3
-          """Apply hybridswap payload fallback v2 to Opd2513UfsLogDxe.c (idempotent, fail-loud)."""
+          """Apply hybridswap payload fallback v3 to Opd2513UfsLogDxe.c (idempotent, fail-loud).
+
+          v3 changes vs v2 (v2 crashed with old rawdump log unchanged, i.e. before the
+          first hs-start FlushLogNow -- and before the stock uefi-ufs-v3 flush):
+          - DEBUG marker as the very first entry statement (captured by any later flush).
+          - hs-entry checkpoint flushed immediately after GPT/rawdump verification and
+            summary setup: the earliest point FlushLogNow can work (needs verified GPT
+            + DMA buffers). PublishHybridswapPayload runs right after it, before the
+            stock uefi-ufs-v3 flush and before ABL UTRL restore.
+          - No silent guard returns: embedded-payload / not-ready guards flush
+            hs-guard-embedded / hs-guard-notready when flushing is possible.
+          - AllocateMaxAddress cap page-aligned (0xAFFFF000, was unaligned 0xAFFFFFFF)
+            and buffer end checked against the 12GB DRAM top 0xB00000000.
+          - BPB bytes/sector validated; hs-r0 after first read chunk; publish failure
+            frees pages and clears mPayloadBase.
+          """
           import sys
+
           path = sys.argv[1]
           src = open(path).read()
           if "PublishHybridswapPayload" in src:
-              print("already patched"); sys.exit(0)
-          c_code = '\n/* ---- hybridswap payload fallback v2 (local patch) ----\n   Checkpoint tags flushed to rawdump: hs-start, hs-gpt, hs-alloc,\n   hs-r1..hs-r4 (read progress), hs-read, hs-pub. Last tag in the\n   rawdump header = furthest stage reached before a reset. */\nSTATIC BOOLEAN FlushLogNow (IN CONST CHAR8 *Tag, IN BOOLEAN UseOwnListNow);\nSTATIC\nVOID\nPublishHybridswapPayload (\n  VOID\n  )\n{\n  UINT64      FirstLba = 0;\n  UINT64      LastLba  = 0;\n  UINT32      FatSectors;\n  UINT64      PayloadBytes;\n  UINTN       Pages;\n  EFI_PHYSICAL_ADDRESS Addr;\n  UINT8       *Buf;\n  UINT64      Sectors4k;\n  UINT64      Done;\n  UINTN       Mark;\n  EFI_HANDLE  Handle;\n  EFI_STATUS  Status;\n  UINTN       Idx;\n  STATIC CONST CHAR8 *ReadTags[4] = { "hs-r1", "hs-r2", "hs-r3", "hs-r4" };\n\n  if ((mPayloadBase != NULL) || (mSectorBuf == NULL) || (mDataBuf == NULL) ||\n      !mGptRawdumpVerified)\n  {\n    return;\n  }\n  (VOID)FlushLogNow ("hs-start", FALSE);\n  if (EFI_ERROR (UfsReadBlocks (2, 1, mSectorBuf))) {\n    return;\n  }\n  for (Idx = 0; Idx < 32; Idx++) {\n    UINT8   *Ent  = mSectorBuf + (Idx * 128);\n    UINT16  *Name = (UINT16 *)(Ent + 56);\n    if (CheckUtf16NameEq (Name, "hybridswap")) {\n      FirstLba = *(UINT64 *)(Ent + 32);\n      LastLba  = *(UINT64 *)(Ent + 40);\n      break;\n    }\n  }\n  if ((FirstLba == 0) || (LastLba <= FirstLba) ||\n      (LastLba - FirstLba + 1 < 51200ULL) || (LastLba - FirstLba + 1 > 1048576ULL))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap GPT entry not sane (%llu..%llu)\\n", FirstLba, LastLba));\n    (VOID)FlushLogNow ("hs-nogpt", FALSE);\n    return;\n  }\n  if (EFI_ERROR (UfsReadBlocks (FirstLba, 1, mSectorBuf))) {\n    return;\n  }\n  if ((CompareMem (mSectorBuf + 82, "FAT32   ", 8) != 0) ||\n      (CompareMem (mSectorBuf + 71, "ICELANDESP ", 11) != 0))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap has no ICELANDESP FAT32 at offset 0\\n"));\n    (VOID)FlushLogNow ("hs-nofat", FALSE);\n    return;\n  }\n  FatSectors   = *(UINT32 *)(mSectorBuf + 32);\n  PayloadBytes = (UINT64)FatSectors * OPD2513_BLK_SIZE;\n  if ((PayloadBytes < 1048576ULL) || (PayloadBytes > 512ULL * 1024 * 1024) ||\n      (PayloadBytes > (LastLba - FirstLba + 1) * UFS_SECTOR_SIZE))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ICELANDESP size %llu not sane\\n", PayloadBytes));\n    (VOID)FlushLogNow ("hs-badsize", FALSE);\n    return;\n  }\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap %llu..%llu ESP %llu MiB\\n",\n          FirstLba, LastLba, PayloadBytes >> 20));\n  (VOID)FlushLogNow ("hs-gpt", FALSE);\n  Pages = (UINTN)((PayloadBytes + 4095) / 4096);\n  /* 12GB unit: high DRAM window ends at 0xB00000000. The firmware memory\n     map is the 16GB baseline (High_RAM up to ~0xBFFDA0000), so cap the\n     allocation below the real top to avoid nonexistent RAM. */\n  Addr   = 0xAFFFFFFFULL;\n  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr);\n  if (EFI_ERROR (Status) || (Addr >= 0xB00000000ULL)) {\n    DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: AllocatePages %u below 12GB top failed %r addr=0x%llx\\n",\n            (UINT32)Pages, Status, (UINT64)Addr));\n    (VOID)FlushLogNow ("hs-noalloc", FALSE);\n    return;\n  }\n  Buf = (UINT8 *)(UINTN)Addr;\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: payload buffer at 0x%llx (%u pages)\\n",\n          (UINT64)Addr, (UINT32)Pages));\n  (VOID)FlushLogNow ("hs-alloc", FALSE);\n  Sectors4k = (PayloadBytes + UFS_SECTOR_SIZE - 1) / UFS_SECTOR_SIZE;\n  Mark      = 0;\n  for (Done = 0; Done < Sectors4k; ) {\n    UINT32  Chunk = (UINT32)MIN ((UINT64)MAX_XFER_SECTORS, Sectors4k - Done);\n    Status = UfsReadBlocks (FirstLba + Done, Chunk, Buf + Done * UFS_SECTOR_SIZE);\n    if (EFI_ERROR (Status)) {\n      DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: hybridswap read at +%llu failed %r\\n", Done, Status));\n      (VOID)FlushLogNow ("hs-readfail", FALSE);\n      gBS->FreePages (Addr, Pages);\n      return;\n    }\n    Done += Chunk;\n    if ((Mark < 4) && (Done >= (Sectors4k * (Mark + 1)) / 5)) {\n      DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: read %llu/%llu sectors\\n", Done, Sectors4k));\n      (VOID)FlushLogNow (ReadTags[Mark], FALSE);\n      Mark++;\n    }\n  }\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ESP read complete, first bytes %02x %02x %02x\\n",\n          Buf[0], Buf[1], Buf[2]));\n  (VOID)FlushLogNow ("hs-read", FALSE);\n  mPayloadBase                   = Buf;\n  mPayloadMedia.MediaId          = 1;\n  mPayloadMedia.RemovableMedia   = FALSE;\n  mPayloadMedia.MediaPresent     = TRUE;\n  mPayloadMedia.LogicalPartition = FALSE;\n  mPayloadMedia.ReadOnly         = TRUE;\n  mPayloadMedia.WriteCaching     = FALSE;\n  mPayloadMedia.BlockSize        = OPD2513_BLK_SIZE;\n  mPayloadMedia.IoAlign          = 1;\n  mPayloadMedia.LastBlock        = (PayloadBytes / OPD2513_BLK_SIZE) - 1;\n  Handle = NULL;\n  Status = gBS->InstallMultipleProtocolInterfaces (\n                  &Handle,\n                  &gEfiDevicePathProtocolGuid,\n                  &mPayloadDp,\n                  &gEfiBlockIoProtocolGuid,\n                  &mPayloadBlkIo,\n                  NULL\n                  );\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap ESP %llu MiB at LBA %llu published -> %r\\n",\n          PayloadBytes >> 20, FirstLba, Status));\n  (VOID)FlushLogNow (EFI_ERROR (Status) ? "hs-pubfail" : "hs-pub", FALSE);\n}\n\n'
+              print("already patched")
+              sys.exit(0)
+
+          c_code = r'''
+          /* ---- hybridswap payload fallback v3 (local patch) ----
+             Checkpoint tags flushed to rawdump: hs-entry, hs-start, hs-gpt, hs-alloc,
+             hs-r0..hs-r4 (read progress), hs-read, hs-pub; failures hs-guard-*,
+             hs-nogpt, hs-nofat, hs-badsize, hs-noalloc, hs-readfail, hs-pubfail.
+             Last tag in the rawdump header = furthest stage reached before a reset. */
+          STATIC BOOLEAN FlushLogNow (IN CONST CHAR8 *Tag, IN BOOLEAN UseOwnListNow);
+          STATIC
+          VOID
+          PublishHybridswapPayload (
+            VOID
+            )
+          {
+            UINT64      FirstLba = 0;
+            UINT64      LastLba  = 0;
+            UINT32      FatSectors;
+            UINT64      PayloadBytes;
+            UINTN       Pages;
+            EFI_PHYSICAL_ADDRESS Addr;
+            UINT8       *Buf;
+            UINT64      Sectors4k;
+            UINT64      Done;
+            UINTN       Mark;
+            EFI_HANDLE  Handle;
+            EFI_STATUS  Status;
+            UINTN       Idx;
+            STATIC CONST CHAR8 *ReadTags[5] = { "hs-r0", "hs-r1", "hs-r2", "hs-r3", "hs-r4" };
+
+            DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: HS-V3 publish start payloadBase=%p verified=%u\n",
+                    mPayloadBase, mGptRawdumpVerified));
+            if (!mGptRawdumpVerified || (mSectorBuf == NULL) || (mDataBuf == NULL) ||
+                (mChunkBuf == NULL) || (mUtrlBuf == NULL))
+            {
+              DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: HS-V3 not ready, skipping\n"));
+              return;
+            }
+            if (mPayloadBase != NULL) {
+              (VOID)FlushLogNow ("hs-guard-embedded", FALSE);
+              return;
+            }
+            (VOID)FlushLogNow ("hs-start", FALSE);
+            if (EFI_ERROR (UfsReadBlocks (2, 1, mSectorBuf))) {
+              (VOID)FlushLogNow ("hs-readfail", FALSE);
+              return;
+            }
+            for (Idx = 0; Idx < 32; Idx++) {
+              UINT8   *Ent  = mSectorBuf + (Idx * 128);
+              UINT16  *Name = (UINT16 *)(Ent + 56);
+              if (CheckUtf16NameEq (Name, "hybridswap")) {
+                FirstLba = *(UINT64 *)(Ent + 32);
+                LastLba  = *(UINT64 *)(Ent + 40);
+                break;
+              }
+            }
+            if ((FirstLba == 0) || (LastLba <= FirstLba) ||
+                (LastLba - FirstLba + 1 < 51200ULL) || (LastLba - FirstLba + 1 > 1048576ULL))
+            {
+              DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap GPT entry not sane (%llu..%llu)\n", FirstLba, LastLba));
+              (VOID)FlushLogNow ("hs-nogpt", FALSE);
+              return;
+            }
+            if (EFI_ERROR (UfsReadBlocks (FirstLba, 1, mSectorBuf))) {
+              (VOID)FlushLogNow ("hs-readfail", FALSE);
+              return;
+            }
+            if ((CompareMem (mSectorBuf + 82, "FAT32   ", 8) != 0) ||
+                (CompareMem (mSectorBuf + 71, "ICELANDESP ", 11) != 0) ||
+                (*(UINT16 *)(mSectorBuf + 11) != OPD2513_BLK_SIZE))
+            {
+              DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap has no ICELANDESP FAT32 at offset 0\n"));
+              (VOID)FlushLogNow ("hs-nofat", FALSE);
+              return;
+            }
+            FatSectors   = *(UINT32 *)(mSectorBuf + 32);
+            PayloadBytes = (UINT64)FatSectors * OPD2513_BLK_SIZE;
+            if ((PayloadBytes < 1048576ULL) || (PayloadBytes > 512ULL * 1024 * 1024) ||
+                (PayloadBytes > (LastLba - FirstLba + 1) * UFS_SECTOR_SIZE))
+            {
+              DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ICELANDESP size %llu not sane\n", PayloadBytes));
+              (VOID)FlushLogNow ("hs-badsize", FALSE);
+              return;
+            }
+            DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap %llu..%llu ESP %llu MiB\n",
+                    FirstLba, LastLba, PayloadBytes >> 20));
+            (VOID)FlushLogNow ("hs-gpt", FALSE);
+            Pages = (UINTN)((PayloadBytes + 4095) / 4096);
+            /* 12GB unit: high DRAM window ends at 0xB00000000. The firmware memory
+               map is the 16GB baseline (High_RAM up to ~0xBFFDA0000), so cap the
+               allocation below the real top to avoid nonexistent RAM. Cap must be
+               page aligned for AllocateMaxAddress. */
+            Addr   = 0xAFFFF000ULL;
+            Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr);
+            if (EFI_ERROR (Status) || (Addr + PayloadBytes > 0xB00000000ULL)) {
+              DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: AllocatePages %u below 12GB top failed %r addr=0x%llx\n",
+                      (UINT32)Pages, Status, (UINT64)Addr));
+              (VOID)FlushLogNow ("hs-noalloc", FALSE);
+              return;
+            }
+            Buf = (UINT8 *)(UINTN)Addr;
+            DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: payload buffer at 0x%llx (%u pages)\n",
+                    (UINT64)Addr, (UINT32)Pages));
+            (VOID)FlushLogNow ("hs-alloc", FALSE);
+            Sectors4k = (PayloadBytes + UFS_SECTOR_SIZE - 1) / UFS_SECTOR_SIZE;
+            Mark      = 0;
+            for (Done = 0; Done < Sectors4k; ) {
+              UINT32  Chunk = (UINT32)MIN ((UINT64)MAX_XFER_SECTORS, Sectors4k - Done);
+              Status = UfsReadBlocks (FirstLba + Done, Chunk, Buf + Done * UFS_SECTOR_SIZE);
+              if (EFI_ERROR (Status)) {
+                DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: hybridswap read at +%llu failed %r\n", Done, Status));
+                (VOID)FlushLogNow ("hs-readfail", FALSE);
+                gBS->FreePages (Addr, Pages);
+                return;
+              }
+              Done += Chunk;
+              if ((Mark < 5) && (Done >= (Sectors4k * (Mark + 1)) / 6)) {
+                DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: read %llu/%llu sectors\n", Done, Sectors4k));
+                (VOID)FlushLogNow (ReadTags[Mark], FALSE);
+                Mark++;
+              }
+            }
+            DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ESP read complete, first bytes %02x %02x %02x\n",
+                    Buf[0], Buf[1], Buf[2]));
+            (VOID)FlushLogNow ("hs-read", FALSE);
+            mPayloadBase                   = Buf;
+            mPayloadMedia.MediaId          = 1;
+            mPayloadMedia.RemovableMedia   = FALSE;
+            mPayloadMedia.MediaPresent     = TRUE;
+            mPayloadMedia.LogicalPartition = FALSE;
+            mPayloadMedia.ReadOnly         = TRUE;
+            mPayloadMedia.WriteCaching     = FALSE;
+            mPayloadMedia.BlockSize        = OPD2513_BLK_SIZE;
+            mPayloadMedia.IoAlign          = 1;
+            mPayloadMedia.LastBlock        = (PayloadBytes / OPD2513_BLK_SIZE) - 1;
+            Handle = NULL;
+            Status = gBS->InstallMultipleProtocolInterfaces (
+                            &Handle,
+                            &gEfiDevicePathProtocolGuid,
+                            &mPayloadDp,
+                            &gEfiBlockIoProtocolGuid,
+                            &mPayloadBlkIo,
+                            NULL
+                            );
+            DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap ESP %llu MiB at LBA %llu published -> %r\n",
+                    PayloadBytes >> 20, FirstLba, Status));
+            if (EFI_ERROR (Status)) {
+              mPayloadBase = NULL;
+              gBS->FreePages (Addr, Pages);
+              (VOID)FlushLogNow ("hs-pubfail", FALSE);
+              return;
+            }
+            (VOID)FlushLogNow ("hs-pub", FALSE);
+          }
+
+          '''
+
           anchor_fn = "STATIC\nBOOLEAN\nFlushLogNow ("
           assert src.count(anchor_fn) == 1, "FlushLogNow anchor not unique"
           src = src.replace(anchor_fn, c_code + anchor_fn, 1)
-          anchor_call = "  /* Restore ABL UTRLBA before continuing or resetting */"
-          assert src.count(anchor_call) == 1, "restore anchor not unique"
-          src = src.replace(anchor_call, "  PublishHybridswapPayload ();\n\n" + anchor_call, 1)
+
+          # Earliest entry marker: first statement of the driver entry point.
+          anchor_entry = "  /* Probe Qualcomm Gunyah EL2 Hardware Watchdog SMC availability */"
+          assert src.count(anchor_entry) == 1, "entry anchor not unique"
+          src = src.replace(
+              anchor_entry,
+              '  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: HS-V3 driver entry reached\\n"));\n\n'
+              + anchor_entry,
+              1,
+          )
+
+          # Earliest possible rawdump checkpoint + publish: right after GPT/rawdump
+          # verification and summary setup, before the stock uefi-ufs-v3 flush.
+          anchor_stage4 = "  /* Stage 4: Bounded write of OPD2513LOG01 header"
+          assert src.count(anchor_stage4) == 1, "stage4 anchor not unique"
+          src = src.replace(
+              anchor_stage4,
+              "  if (mGptRawdumpVerified) {\n"
+              '    (VOID)FlushLogNow ("hs-entry", FALSE);\n'
+              "    PublishHybridswapPayload ();\n"
+              "  }\n\n"
+              + anchor_stage4,
+              1,
+          )
+
           open(path, "w").write(src)
           print("patched", path)
           PYEOF
@@ -246,6 +440,7 @@ jobs:
         run: |
           if [ "$UEFI_ONLY" = true ]; then
             mkdir -p artifacts
+            (cd UniXNU && ./unixnu build firmware -D ../device --uefi ../uefi-iceland)
             (cd UniXNU && ./unixnu bootimg -D ../device --uefi ../uefi-iceland --ramdisk none -o ../artifacts/boot-uefi-only.img)
             ls -la artifacts/boot-uefi-only.img
           else
