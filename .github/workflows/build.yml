@@ -68,6 +68,9 @@ jobs:
           sed -i '' 's/^void on_scan_done() {/void on_scan_done(int) {/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/{ on_scan_done(); }/{ on_scan_done(0); }/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/OPD_UNIXNU_FIRST_LBA  39833595ULL/OPD_UNIXNU_FIRST_LBA  85123067ULL/; s/OPD_UNIXNU_LAST_LBA   61853690ULL/OPD_UNIXNU_LAST_LBA   124444666ULL/' device/patches/xnu-12377/iceland-board-ufs-pac.patch
+          # Try uefi-chunks ramdisk compression so boot.img may fit 96MiB boot_b
+          printf '\n[bootimg.image]\nheader_version = 4\nembed_ramdisk_in_kernel = true\nramdisk_compression = "uefi-chunks"\nramdisk_max_bytes = 199229440\n' >> device/board.toml
+          grep -A5 'bootimg.image' device/board.toml
           grep -E '^(first_lba|last_lba|data_gib)' device/board.toml
           grep -E 'OPD_UNIXNU_(FIRST|LAST)_LBA' device/patches/xnu-12377/iceland-board-ufs-pac.patch
       - name: Check out core sources
@@ -253,6 +256,11 @@ jobs:
         with:
           name: boot-uefi-only
           path: artifacts/boot-uefi-only.img
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-img
+          path: artifacts/boot.img
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
