@@ -250,7 +250,7 @@ jobs:
             }
             if ((CompareMem (mSectorBuf + 82, "FAT32   ", 8) != 0) ||
                 (CompareMem (mSectorBuf + 71, "ICELANDESP ", 11) != 0) ||
-                (*(UINT16 *)(mSectorBuf + 11) != OPD2513_BLK_SIZE))
+                ((*(UINT16 *)(mSectorBuf + 11) != 512) && (*(UINT16 *)(mSectorBuf + 11) != OPD2513_BLK_SIZE)))
             {
               DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap has no ICELANDESP FAT32 at offset 0\n"));
               (VOID)FlushLogNow ("hs-nofat", FALSE);
@@ -360,7 +360,7 @@ jobs:
               anchor_stage4,
               "  if (mGptRawdumpVerified) {\n"
               '    (VOID)FlushLogNow ("hs-entry", FALSE);\n'
-              "    PublishHybridswapPayload ();\n"
+              "    /* v4 bisect: publish disabled, checkpoint only */\n"
               "  }\n\n"
               + anchor_stage4,
               1,
@@ -445,7 +445,7 @@ jobs:
             mkdir -p "$DTBDIR"
             dtc -I dts -O dtb -i device/dts -i UniXNU-sm8850-common/dts -o "$DTBDIR/hardware.dtb" device/dts/iceland.dts
             (cd UniXNU && ./unixnu bootimg -D ../device --uefi ../uefi-iceland --ramdisk none -o ../artifacts/boot-uefi-only.img)
-            ls -la artifacts/boot-uefi-only.img
+            ls -la artifacts/boot-uefi-only.img && shasum -a 256 artifacts/boot-uefi-only.img
           else
             (cd device && scripts/package.sh --os macos-27 --uefi ../uefi-iceland)
           fi
@@ -489,7 +489,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: boot-uefi-only
+          name: boot-uefi-only-v4
           path: artifacts/boot-uefi-only.img
           retention-days: 3
       - uses: actions/upload-artifact@v4
