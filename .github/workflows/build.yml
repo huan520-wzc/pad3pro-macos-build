@@ -441,6 +441,9 @@ jobs:
           if [ "$UEFI_ONLY" = true ]; then
             mkdir -p artifacts
             (cd UniXNU && ./unixnu build firmware -D ../device --uefi ../uefi-iceland)
+            DTBDIR=UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/device-tree
+            mkdir -p "$DTBDIR"
+            dtc -I dts -O dtb -i device/dts -i UniXNU-sm8850-common/dts -o "$DTBDIR/hardware.dtb" device/dts/iceland.dts
             (cd UniXNU && ./unixnu bootimg -D ../device --uefi ../uefi-iceland --ramdisk none -o ../artifacts/boot-uefi-only.img)
             ls -la artifacts/boot-uefi-only.img
           else
