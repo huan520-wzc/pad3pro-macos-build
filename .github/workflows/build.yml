@@ -24,6 +24,10 @@ on:
         description: Build the userdata root image
         type: boolean
         default: true
+      uefi_only:
+        description: UEFI-only slim build (skip macOS images/root; boot-uefi-only artifact only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,7 +72,8 @@ jobs:
           sed -i '' 's/^void on_scan_done() {/void on_scan_done(int) {/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/{ on_scan_done(); }/{ on_scan_done(0); }/' device/package/wifi/IcelandWifiNet.cpp
           sed -i '' 's/OPD_UNIXNU_FIRST_LBA  39833595ULL/OPD_UNIXNU_FIRST_LBA  85123067ULL/; s/OPD_UNIXNU_LAST_LBA   61853690ULL/OPD_UNIXNU_LAST_LBA   124444666ULL/' device/patches/xnu-12377/iceland-board-ufs-pac.patch
-          grep -E '^(first_lba|last_lba|data_gib)' device/board.toml
+          sed -i '' 's/^timeout = 1$/timeout = 30/' device/board.toml
+          grep -E '^(first_lba|last_lba|data_gib|timeout)' device/board.toml
           grep -E 'OPD_UNIXNU_(FIRST|LAST)_LBA' device/patches/xnu-12377/iceland-board-ufs-pac.patch
       - name: Check out core sources
         uses: actions/checkout@v4
@@ -154,13 +159,13 @@ jobs:
         run: |
           python3 - uefi-iceland/Platforms/OnePlus/icelandPkg/Drivers/Opd2513UfsLogDxe/Opd2513UfsLogDxe.c <<'PYEOF'
           #!/usr/bin/env python3
-          """Apply hybridswap payload fallback to Opd2513UfsLogDxe.c (idempotent, fail-loud)."""
+          """Apply hybridswap payload fallback v2 to Opd2513UfsLogDxe.c (idempotent, fail-loud)."""
           import sys
           path = sys.argv[1]
           src = open(path).read()
           if "PublishHybridswapPayload" in src:
               print("already patched"); sys.exit(0)
-          c_code = '\n/* ---- hybridswap payload fallback (local patch) ----\n   When no initrd/embedded payload was published, look for the FAT32 ESP\n   (label ICELANDESP) dd-written at offset 0 of the GPT partition named\n   "hybridswap", copy it to RAM and publish it as read-only BlockIo,\n   exactly like PublishEmbeddedPayload does for the appended payload. */\nSTATIC\nVOID\nPublishHybridswapPayload (\n  VOID\n  )\n{\n  UINT64      FirstLba = 0;\n  UINT64      LastLba  = 0;\n  UINT32      FatSectors;\n  UINT64      PayloadBytes;\n  UINTN       Pages;\n  UINT8       *Buf;\n  UINT64      Sectors4k;\n  UINT64      Done;\n  EFI_HANDLE  Handle;\n  EFI_STATUS  Status;\n  UINTN       Idx;\n\n  if (mPayloadBase != NULL) {\n    return;\n  }\n  if (EFI_ERROR (UfsReadBlocks (2, 1, mSectorBuf))) {\n    return;\n  }\n  for (Idx = 0; Idx < 32; Idx++) {\n    UINT8   *Ent  = mSectorBuf + (Idx * 128);\n    UINT16  *Name = (UINT16 *)(Ent + 56);\n    if (CheckUtf16NameEq (Name, "hybridswap")) {\n      FirstLba = *(UINT64 *)(Ent + 32);\n      LastLba  = *(UINT64 *)(Ent + 40);\n      break;\n    }\n  }\n  if ((FirstLba == 0) || (LastLba <= FirstLba) ||\n      (LastLba - FirstLba + 1 < 51200ULL) || (LastLba - FirstLba + 1 > 1048576ULL))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap GPT entry not sane (%llu..%llu)\\n", FirstLba, LastLba));\n    return;\n  }\n  if (EFI_ERROR (UfsReadBlocks (FirstLba, 1, mSectorBuf))) {\n    return;\n  }\n  if ((CompareMem (mSectorBuf + 82, "FAT32   ", 8) != 0) ||\n      (CompareMem (mSectorBuf + 71, "ICELANDESP ", 11) != 0))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap has no ICELANDESP FAT32 at offset 0\\n"));\n    return;\n  }\n  FatSectors   = *(UINT32 *)(mSectorBuf + 32);\n  PayloadBytes = (UINT64)FatSectors * OPD2513_BLK_SIZE;\n  if ((PayloadBytes < 1048576ULL) || (PayloadBytes > 512ULL * 1024 * 1024) ||\n      (PayloadBytes > (LastLba - FirstLba + 1) * UFS_SECTOR_SIZE))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ICELANDESP size %llu not sane\\n", PayloadBytes));\n    return;\n  }\n  Pages = (UINTN)((PayloadBytes + 4095) / 4096);\n  Buf   = AllocatePages (Pages);\n  if (Buf == NULL) {\n    DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: AllocatePages %u failed\\n", (UINT32)Pages));\n    return;\n  }\n  Sectors4k = (PayloadBytes + UFS_SECTOR_SIZE - 1) / UFS_SECTOR_SIZE;\n  for (Done = 0; Done < Sectors4k; ) {\n    UINT32  Chunk = (UINT32)MIN ((UINT64)MAX_XFER_SECTORS, Sectors4k - Done);\n    Status = UfsReadBlocks (FirstLba + Done, Chunk, Buf + Done * UFS_SECTOR_SIZE);\n    if (EFI_ERROR (Status)) {\n      DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: hybridswap read at +%llu failed %r\\n", Done, Status));\n      FreePages (Buf, Pages);\n      return;\n    }\n    Done += Chunk;\n  }\n  mPayloadBase                   = Buf;\n  mPayloadMedia.MediaId          = 1;\n  mPayloadMedia.RemovableMedia   = FALSE;\n  mPayloadMedia.MediaPresent     = TRUE;\n  mPayloadMedia.LogicalPartition = FALSE;\n  mPayloadMedia.ReadOnly         = TRUE;\n  mPayloadMedia.WriteCaching     = FALSE;\n  mPayloadMedia.BlockSize        = OPD2513_BLK_SIZE;\n  mPayloadMedia.IoAlign          = 1;\n  mPayloadMedia.LastBlock        = (PayloadBytes / OPD2513_BLK_SIZE) - 1;\n  Handle = NULL;\n  Status = gBS->InstallMultipleProtocolInterfaces (\n                  &Handle,\n                  &gEfiDevicePathProtocolGuid,\n                  &mPayloadDp,\n                  &gEfiBlockIoProtocolGuid,\n                  &mPayloadBlkIo,\n                  NULL\n                  );\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap ESP %llu MiB at LBA %llu published -> %r\\n",\n          PayloadBytes >> 20, FirstLba, Status));\n}\n\n'
+          c_code = '\n/* ---- hybridswap payload fallback v2 (local patch) ----\n   Checkpoint tags flushed to rawdump: hs-start, hs-gpt, hs-alloc,\n   hs-r1..hs-r4 (read progress), hs-read, hs-pub. Last tag in the\n   rawdump header = furthest stage reached before a reset. */\nSTATIC BOOLEAN FlushLogNow (IN CONST CHAR8 *Tag, IN BOOLEAN UseOwnListNow);\nSTATIC\nVOID\nPublishHybridswapPayload (\n  VOID\n  )\n{\n  UINT64      FirstLba = 0;\n  UINT64      LastLba  = 0;\n  UINT32      FatSectors;\n  UINT64      PayloadBytes;\n  UINTN       Pages;\n  EFI_PHYSICAL_ADDRESS Addr;\n  UINT8       *Buf;\n  UINT64      Sectors4k;\n  UINT64      Done;\n  UINTN       Mark;\n  EFI_HANDLE  Handle;\n  EFI_STATUS  Status;\n  UINTN       Idx;\n  STATIC CONST CHAR8 *ReadTags[4] = { "hs-r1", "hs-r2", "hs-r3", "hs-r4" };\n\n  if ((mPayloadBase != NULL) || (mSectorBuf == NULL) || (mDataBuf == NULL) ||\n      !mGptRawdumpVerified)\n  {\n    return;\n  }\n  (VOID)FlushLogNow ("hs-start", FALSE);\n  if (EFI_ERROR (UfsReadBlocks (2, 1, mSectorBuf))) {\n    return;\n  }\n  for (Idx = 0; Idx < 32; Idx++) {\n    UINT8   *Ent  = mSectorBuf + (Idx * 128);\n    UINT16  *Name = (UINT16 *)(Ent + 56);\n    if (CheckUtf16NameEq (Name, "hybridswap")) {\n      FirstLba = *(UINT64 *)(Ent + 32);\n      LastLba  = *(UINT64 *)(Ent + 40);\n      break;\n    }\n  }\n  if ((FirstLba == 0) || (LastLba <= FirstLba) ||\n      (LastLba - FirstLba + 1 < 51200ULL) || (LastLba - FirstLba + 1 > 1048576ULL))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap GPT entry not sane (%llu..%llu)\\n", FirstLba, LastLba));\n    (VOID)FlushLogNow ("hs-nogpt", FALSE);\n    return;\n  }\n  if (EFI_ERROR (UfsReadBlocks (FirstLba, 1, mSectorBuf))) {\n    return;\n  }\n  if ((CompareMem (mSectorBuf + 82, "FAT32   ", 8) != 0) ||\n      (CompareMem (mSectorBuf + 71, "ICELANDESP ", 11) != 0))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap has no ICELANDESP FAT32 at offset 0\\n"));\n    (VOID)FlushLogNow ("hs-nofat", FALSE);\n    return;\n  }\n  FatSectors   = *(UINT32 *)(mSectorBuf + 32);\n  PayloadBytes = (UINT64)FatSectors * OPD2513_BLK_SIZE;\n  if ((PayloadBytes < 1048576ULL) || (PayloadBytes > 512ULL * 1024 * 1024) ||\n      (PayloadBytes > (LastLba - FirstLba + 1) * UFS_SECTOR_SIZE))\n  {\n    DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ICELANDESP size %llu not sane\\n", PayloadBytes));\n    (VOID)FlushLogNow ("hs-badsize", FALSE);\n    return;\n  }\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap %llu..%llu ESP %llu MiB\\n",\n          FirstLba, LastLba, PayloadBytes >> 20));\n  (VOID)FlushLogNow ("hs-gpt", FALSE);\n  Pages = (UINTN)((PayloadBytes + 4095) / 4096);\n  /* 12GB unit: high DRAM window ends at 0xB00000000. The firmware memory\n     map is the 16GB baseline (High_RAM up to ~0xBFFDA0000), so cap the\n     allocation below the real top to avoid nonexistent RAM. */\n  Addr   = 0xAFFFFFFFULL;\n  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr);\n  if (EFI_ERROR (Status) || (Addr >= 0xB00000000ULL)) {\n    DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: AllocatePages %u below 12GB top failed %r addr=0x%llx\\n",\n            (UINT32)Pages, Status, (UINT64)Addr));\n    (VOID)FlushLogNow ("hs-noalloc", FALSE);\n    return;\n  }\n  Buf = (UINT8 *)(UINTN)Addr;\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: payload buffer at 0x%llx (%u pages)\\n",\n          (UINT64)Addr, (UINT32)Pages));\n  (VOID)FlushLogNow ("hs-alloc", FALSE);\n  Sectors4k = (PayloadBytes + UFS_SECTOR_SIZE - 1) / UFS_SECTOR_SIZE;\n  Mark      = 0;\n  for (Done = 0; Done < Sectors4k; ) {\n    UINT32  Chunk = (UINT32)MIN ((UINT64)MAX_XFER_SECTORS, Sectors4k - Done);\n    Status = UfsReadBlocks (FirstLba + Done, Chunk, Buf + Done * UFS_SECTOR_SIZE);\n    if (EFI_ERROR (Status)) {\n      DEBUG ((EFI_D_ERROR, "OPD2513PAYLOAD: hybridswap read at +%llu failed %r\\n", Done, Status));\n      (VOID)FlushLogNow ("hs-readfail", FALSE);\n      gBS->FreePages (Addr, Pages);\n      return;\n    }\n    Done += Chunk;\n    if ((Mark < 4) && (Done >= (Sectors4k * (Mark + 1)) / 5)) {\n      DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: read %llu/%llu sectors\\n", Done, Sectors4k));\n      (VOID)FlushLogNow (ReadTags[Mark], FALSE);\n      Mark++;\n    }\n  }\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: ESP read complete, first bytes %02x %02x %02x\\n",\n          Buf[0], Buf[1], Buf[2]));\n  (VOID)FlushLogNow ("hs-read", FALSE);\n  mPayloadBase                   = Buf;\n  mPayloadMedia.MediaId          = 1;\n  mPayloadMedia.RemovableMedia   = FALSE;\n  mPayloadMedia.MediaPresent     = TRUE;\n  mPayloadMedia.LogicalPartition = FALSE;\n  mPayloadMedia.ReadOnly         = TRUE;\n  mPayloadMedia.WriteCaching     = FALSE;\n  mPayloadMedia.BlockSize        = OPD2513_BLK_SIZE;\n  mPayloadMedia.IoAlign          = 1;\n  mPayloadMedia.LastBlock        = (PayloadBytes / OPD2513_BLK_SIZE) - 1;\n  Handle = NULL;\n  Status = gBS->InstallMultipleProtocolInterfaces (\n                  &Handle,\n                  &gEfiDevicePathProtocolGuid,\n                  &mPayloadDp,\n                  &gEfiBlockIoProtocolGuid,\n                  &mPayloadBlkIo,\n                  NULL\n                  );\n  DEBUG ((EFI_D_WARN, "OPD2513PAYLOAD: hybridswap ESP %llu MiB at LBA %llu published -> %r\\n",\n          PayloadBytes >> 20, FirstLba, Status));\n  (VOID)FlushLogNow (EFI_ERROR (Status) ? "hs-pubfail" : "hs-pub", FALSE);\n}\n\n'
           anchor_fn = "STATIC\nBOOLEAN\nFlushLogNow ("
           assert src.count(anchor_fn) == 1, "FlushLogNow anchor not unique"
           src = src.replace(anchor_fn, c_code + anchor_fn, 1)
@@ -217,11 +222,16 @@ jobs:
             device/.cache/firmware
       - name: Prepare installation
         working-directory: UniXNU
+        env:
+          UEFI_ONLY: ${{ inputs.uefi_only }}
         run: |
           ./unixnu defconfig iceland_macos_defconfig -D ../device --os macos-27
-          ./unixnu fetch --os macos-27
-          python3 ../device/scripts/prepare-macos-install.py
+          if [ "$UEFI_ONLY" != true ]; then
+            ./unixnu fetch --os macos-27
+            python3 ../device/scripts/prepare-macos-install.py
+          fi
       - name: Build Ath12kWifi kernel objects
+        if: ${{ !inputs.uefi_only }}
         run: |
           mkdir -p "$HOME/unixnu-out/iceland"
           PYTHONPATH="$PWD/UniXNU/scripts" UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
@@ -231,10 +241,18 @@ jobs:
           echo "ICELAND_ATH12K_OBJS_DIR=$HOME/unixnu-out/iceland/ath12k-wifi-macos27" >> "$GITHUB_ENV"
       - name: Build images
         id: build-images
-        working-directory: device
-        run: scripts/package.sh --os macos-27 --uefi ../uefi-iceland
+        env:
+          UEFI_ONLY: ${{ inputs.uefi_only }}
+        run: |
+          if [ "$UEFI_ONLY" = true ]; then
+            mkdir -p artifacts
+            (cd UniXNU && ./unixnu bootimg -D ../device --uefi ../uefi-iceland --ramdisk none -o ../artifacts/boot-uefi-only.img)
+            ls -la artifacts/boot-uefi-only.img
+          else
+            (cd device && scripts/package.sh --os macos-27 --uefi ../uefi-iceland)
+          fi
       - name: Build root storage
-        if: inputs.root_storage
+        if: ${{ inputs.root_storage && !inputs.uefi_only }}
         working-directory: UniXNU
         run: |
           # iceland verifies the root windows with compile-time image pins (ICELAND_*_IMAGE_SHA256),
@@ -256,6 +274,7 @@ jobs:
           path: artifacts-small/
           retention-days: 3
       - name: Stage device artifacts
+        if: ${{ !inputs.uefi_only }}
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
         run: |
@@ -276,11 +295,13 @@ jobs:
           path: artifacts/boot-uefi-only.img
           retention-days: 3
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.uefi_only }}
         with:
           name: boot-img
           path: artifacts/boot.img
           retention-days: 3
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.uefi_only }}
         with:
           name: iceland-macos-27
           path: artifacts/
